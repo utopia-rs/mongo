@@ -1,8 +1,5 @@
 # Utopia Mongo
 
-> [!IMPORTANT]
-> This repository is a read-only mirror of [`crates/utopia/mongo`](https://github.com/appwrite/appwrite/tree/main/crates/utopia/mongo) in [appwrite/appwrite](https://github.com/appwrite/appwrite). Development happens there — please open issues and pull requests against appwrite/appwrite.
-
 [![Discord](https://img.shields.io/discord/564160730845151244?label=discord)](https://discord.gg/GSeTUeA)
 
 MongoDB client: commands, CRUD, indexes, sessions and transactions with causal consistency, on the official driver.
@@ -13,7 +10,7 @@ This library is maintained by the [Appwrite team](https://appwrite.io).
 
 ```toml
 [dependencies]
-utopia-mongo = { git = "https://github.com/utopia-rs/mongo" }
+utopia-mongo = { git = "https://github.com/appwrite/appwrite" }
 ```
 
 A client for one MongoDB server: run commands, insert, find, update and delete documents, manage collections and indexes, and group writes in transactions. It is the Rust port of `utopia-php/mongo`, on MongoDB's official driver: the commands, the replies and the errors are the ones PHP's client sends and reports, so a PHP service and a Rust service can share a deployment. This guide covers the common tasks, then how the crate is built.
@@ -26,7 +23,7 @@ A client for one MongoDB server: run commands, insert, find, update and delete d
 use utopia_mongo::bson::doc;
 use utopia_mongo::{Client, Config, Options};
 
-tokio::runtime::Runtime::new()?.block_on(async {
+utopia_async::Runtime::new()?.block_on(async {
     let client = Client::new(Config::new("app", "localhost", 27017, "root", "password"))?;
     client.connect().await?;
 
@@ -66,7 +63,7 @@ Transactions need a replica set. Start a session, then either drive the transact
 use utopia_mongo::bson::doc;
 use utopia_mongo::{Client, Config, Options};
 
-tokio::runtime::Runtime::new()?.block_on(async {
+utopia_async::Runtime::new()?.block_on(async {
     let client = Client::new(Config::new("app", "localhost", 27017, "root", "password"))?;
     client.connect().await?;
     let session = client.start_session(doc! {}).await?;
@@ -106,7 +103,27 @@ assert_eq!(
 - **`Error`** (`error.rs`) has one variant per PHP exception class; `Failure` holds what `Utopia\Mongo\Exception` carries and its classification (network, timeout, duplicate key, transient, ...).
 - **Ids**: `create_uuid` makes UUIDv7 ids that grow monotonically within a millisecond, as `ramsey/uuid` makes them for PHP.
 
-Where the driver and PHP's hand-made client differ (a transaction that ran no command, abort errors, the transport itself), the conversion records a deviation in `tests/compat/mongo/spec.json`.
+## Contributing
+
+Development happens in [appwrite/appwrite](https://github.com/appwrite/appwrite), where this crate lives at [`crates/utopia/mongo`](https://github.com/appwrite/appwrite/tree/main/crates/utopia/mongo). Run these commands from a checkout of it. The [contributing guide](https://utopia-rs.dev/contributing) covers each step.
+
+### Test
+
+```bash
+cargo test -p utopia-mongo
+cargo clippy -p utopia-mongo --all-targets -- -D warnings
+cargo fmt --all --check
+```
+
+### Compare with PHP
+
+The client is compared with `utopia-php/mongo` through utopia-database's MongoDB adapter: its cases and fuzz inputs run on both runtimes against one MongoDB server. They need the dev stack (`docker compose up -d`):
+
+```bash
+tests/compat/database/services.sh up
+bin/compat ci database@mongo
+bin/compat fuzz database --op mongo.fuzz_find
+```
 
 ## License
 

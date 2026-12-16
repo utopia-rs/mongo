@@ -14,14 +14,6 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{Error, Result};
 
-/// The server's first message: `r=<nonce>,s=<salt>,i=<iterations>` and
-/// optional extensions (`#` delimiters; `\x21-\x2B\x2D-\x7E` as PHP's
-/// double-quoted string writes those bytes).
-const SERVER_FIRST: &[u8] = b"#^r=([\x21-\x2B\x2D-\x7E/]+),s=((?:[A-Za-z0-9/+]{4})*(?:[A-Za-z0-9/+]{3}=|[A-Za-z0-9/+]{2}==)?),i=([0-9]*)(,[A-Za-z]=[^,])*$#";
-
-/// The server's final message: `v=<verifier>`.
-const SERVER_FINAL: &[u8] = b"#^v=((?:[A-Za-z0-9/+]{4})*(?:[A-Za-z0-9/+]{3}=|[A-Za-z0-9/+]{2}==)?)$#";
-
 /// Who authenticates, and against which database.
 ///
 /// PHP: the `$options` array of `new Auth($options)`.
@@ -148,13 +140,13 @@ impl Auth {
     /// PHP: `generateResponse($challenge, $password)`.
     fn response(&mut self, challenge: &[u8]) -> Option<Vec<u8>> {
         let header = self.gs2_header.clone()?;
-        let matches = preg_match(SERVER_FIRST, challenge)?;
-        let nonce = matches.first()?.clone();
-        let salt = php_std::encoding::base64_decode(matches.get(1)?, false).unwrap_or_default();
+        let (nonce, salt, iterations) = server_first(challenge)?;
+        let nonce = nonce.to_vec();
+        let salt = php_std::encoding::base64_decode(salt, false).unwrap_or_default();
         if salt.is_empty() || salt == b"0" {
             return None;
         }
-        let iterations = php_std::format::intval(php_std::format::Arg::Str(matches.get(2)?), 10);
+        let iterations = php_std::format::intval(php_std::format::Arg::Str(iterations), 10);
         let prefix = &nonce[..nonce.len().min(self.cnonce.len())];
         if prefix != self.cnonce.as_bytes() {
             return None;
@@ -189,8 +181,7 @@ impl Auth {
         let (Some(salted), Some(message)) = (&self.salted_password, &self.auth_message) else {
             return false;
         };
-        let Some(matches) = preg_match(SERVER_FINAL, data) else { return false };
-        let Some(verifier) = matches.first() else { return false };
+        let Some(verifier) = server_final(data) else { return false };
         let proposed = php_std::encoding::base64_decode(verifier, false).unwrap_or_default();
         let server_key = hmac(salted, b"Server Key");
         proposed == hmac(&server_key, message)
@@ -251,26 +242,44 @@ fn cnonce() -> Result<String> {
     Ok(BASE64.encode(bytes))
 }
 
-/// The capture groups of `pattern` in `subject` (group 1 first), as
-/// PHP's `preg_match` fills `$matches`; `None` when it does not match.
-fn preg_match(pattern: &[u8], subject: &[u8]) -> Option<Vec<Vec<u8>>> {
-    use php_std::pcre::Value;
-    let found = php_std::pcre::preg_match(pattern, subject, 0, 0).ok()?.value;
-    if found.result != Value::Int(1) {
-        return None;
+/// The nonce, salt and iteration count of the server's first message,
+/// `r=<nonce>,s=<salt>,i=<iterations>` and extensions of one character
+/// (`,<letter>=<character>`); PHP matches it with
+/// `#^r=([\x21-\x2B\x2D-\x7E/]+),s=(<base64>),i=([0-9]*)(,[A-Za-z]=[^,])*$#`.
+fn server_first(message: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
+    fn parse(message: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
+        let rest = message.strip_prefix(b"r=")?;
+        let end = rest.iter().position(|b| !matches!(b, 0x21..=0x2B | 0x2D..=0x7E)).unwrap_or(rest.len());
+        let (nonce, rest) = rest.split_at(end);
+        let rest = rest.strip_prefix(b",s=")?;
+        let end = rest.iter().position(|&b| b == b',').unwrap_or(rest.len());
+        let (salt, rest) = rest.split_at(end);
+        let rest = rest.strip_prefix(b",i=")?;
+        let end = rest.iter().position(|b| !b.is_ascii_digit()).unwrap_or(rest.len());
+        let (iterations, extensions) = rest.split_at(end);
+        let extension =
+            |chunk: &[u8]| chunk[0] == b',' && chunk[1].is_ascii_alphabetic() && chunk[2] == b'=' && chunk[3] != b',';
+        let extensions = extensions.len().is_multiple_of(4) && extensions.chunks(4).all(extension);
+        (!nonce.is_empty() && base64(salt) && extensions).then_some((nonce, salt, iterations))
     }
-    let groups = found.matches?;
-    Some(
-        groups
-            .entries()
-            .iter()
-            .skip(1)
-            .map(|(_, v)| match v {
-                Value::Str(s) => s.clone(),
-                _ => Vec::new(),
-            })
-            .collect(),
-    )
+    parse(message).or_else(|| parse(message.strip_suffix(b"\n")?))
+}
+
+/// The verifier of the server's final message, `v=<base64>`; PHP matches it
+/// with `#^v=(<base64>)$#`.
+fn server_final(message: &[u8]) -> Option<&[u8]> {
+    let verifier = message.strip_prefix(b"v=")?;
+    let verifier = if base64(verifier) { verifier } else { verifier.strip_suffix(b"\n")? };
+    base64(verifier).then_some(verifier)
+}
+
+/// Whether `text` is padded base64 (`(?:[A-Za-z0-9/+]{4})*` and an optional
+/// last group of three characters and `=` or two and `==`): `$` in PHP's
+/// patterns also matches before a final newline, which the callers strip.
+fn base64(text: &[u8]) -> bool {
+    let alphabet = |b: &u8| b.is_ascii_alphanumeric() || *b == b'/' || *b == b'+';
+    let body = text.strip_suffix(b"==").or_else(|| text.strip_suffix(b"=")).unwrap_or(text);
+    text.len().is_multiple_of(4) && body.iter().all(alphabet)
 }
 
 /// HMAC-SHA-256 of `data` under `key` (PHP's `hmac($key, $str)`).

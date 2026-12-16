@@ -1,18 +1,21 @@
 //! [`Client`]: one MongoDB deployment, reached through the official driver.
 
+use std::borrow::Cow;
 use std::future::Future;
 use std::sync::{Arc, Mutex as SyncMutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use bson::spec::BinarySubtype;
-use bson::{Binary, Bson, Document, doc};
+use bson::spec::{BinarySubtype, ElementType};
+use bson::{Binary, Bson, Document, RawDocument, RawDocumentBuf, doc};
+use futures_util::StreamExt;
 use mongodb::ClientSession;
 use mongodb::error::ErrorKind;
 use mongodb::options::{
     AuthMechanism, ClientOptions, Credential, ReadConcern as DriverReadConcern, ServerAddress, SessionOptions, Tls,
     TlsOptions, TransactionOptions,
 };
-use tokio::sync::Mutex;
+use mongodb::raw_batch_cursor::{RawBatch, RawBatchCursor, SessionRawBatchCursor};
+use utopia_async::sync::Mutex;
 
 use crate::error::{Error, Result};
 
@@ -110,7 +113,7 @@ impl TransactionState {
 /// PHP: the parameters of `new Client(...)`.
 #[derive(Debug, Clone)]
 pub struct Config {
-    /// The default database (`$database`).
+    /// The database the client starts on (`$database`).
     pub database: String,
     /// `$host`.
     pub host: String,
@@ -356,6 +359,19 @@ struct Link {
     cluster_time: Option<Bson>,
     operation_time: Option<Bson>,
     replica_set: Option<bool>,
+    /// The open cursors whose replies hold a string that is not UTF-8, by
+    /// id, for the caller's `getMore` (see [`Client::cursor`]).
+    cursors: Vec<(i64, Held)>,
+}
+
+/// The most cursors a client holds (see [`Link::cursors`]): past it, the
+/// oldest is closed.
+const HELD_CURSORS: usize = 64;
+
+/// A cursor the driver reads raw, with the session it was opened in.
+enum Held {
+    Implicit(RawBatchCursor),
+    Session(SessionRawBatchCursor, Arc<Mutex<ClientSession>>),
 }
 
 impl Link {
@@ -370,6 +386,7 @@ impl Link {
         self.cluster_time = None;
         self.operation_time = None;
         self.replica_set = None;
+        self.cursors.clear();
     }
 }
 
@@ -378,58 +395,185 @@ impl Link {
 /// PHP: `Utopia\Mongo\Client`.
 pub struct Client {
     config: Config,
+    /// The current database (`$database`), held per client like its link.
+    database: SyncMutex<String>,
     driver: SyncMutex<Option<mongodb::Client>>,
     link: SyncMutex<Link>,
 }
 
 /// Whether PHP's extension encodes `command`: a key holding a null byte is
-/// an `UnexpectedValueException` naming the key up to it, a string that is
-/// not UTF-8 (see [`string`]) one naming its field path from the command's
-/// root and quoting its bytes. The extension stops encoding a document at a
-/// null byte key but goes on after a string, and each refusal it throws
-/// replaces the one before (as its previous), so the last one is reported.
+/// an `UnexpectedValueException` naming the key up to it, a string libbson
+/// does not take (see [`string`] and [`encodes`]) one naming its field path
+/// from the command's root and quoting its bytes. Since 2.5.4 the extension stops at the first
+/// of these, in document order (2.5.2 went on and reported the last).
 fn encodable(command: &Document) -> Result<()> {
-    fn walk(document: &Document, path: &mut Vec<String>, last: &mut Option<Vec<u8>>) {
+    fn walk(document: &Document, path: &mut Vec<String>) -> Option<Vec<u8>> {
         for (key, value) in document {
             if let Some((before, _)) = key.split_once('\0') {
-                *last = Some(
+                return Some(
                     format!("BSON keys cannot contain null bytes. Unexpected null byte after \"{before}\".")
                         .into_bytes(),
                 );
-                return;
             }
             path.push(key.clone());
-            value_of(value, path, last);
+            let refused = value_of(value, path);
             path.pop();
-        }
-    }
-    fn value_of(value: &Bson, path: &mut Vec<String>, last: &mut Option<Vec<u8>>) {
-        match value {
-            Bson::Document(d) => walk(d, path, last),
-            Bson::Array(items) => {
-                for (i, item) in items.iter().enumerate() {
-                    path.push(i.to_string());
-                    value_of(item, path, last);
-                    path.pop();
-                }
+            if refused.is_some() {
+                return refused;
             }
-            Bson::Binary(binary) if unencoded(binary).is_some() => {
-                let bytes = unencoded(binary).unwrap_or_default();
+        }
+        None
+    }
+    fn value_of(value: &Bson, path: &mut Vec<String>) -> Option<Vec<u8>> {
+        match value {
+            Bson::Document(d) => walk(d, path),
+            Bson::Array(items) => items.iter().enumerate().find_map(|(i, item)| {
+                path.push(i.to_string());
+                let refused = value_of(item, path);
+                path.pop();
+                refused
+            }),
+            Bson::Binary(binary) => unencoded(binary).filter(|bytes| !encodes(bytes)).map(|bytes| {
                 let mut message =
                     format!("Detected invalid UTF-8 for field path \"{}\": ", path.join(".")).into_bytes();
                 // The message is formatted with `%s`: the string up to its first null byte.
                 message.extend_from_slice(bytes.split(|&b| b == 0).next().unwrap_or_default());
-                *last = Some(message);
-            }
-            _ => {}
+                message
+            }),
+            _ => None,
         }
     }
-    let mut last = None;
-    walk(command, &mut Vec::new(), &mut last);
-    match last {
+    match walk(command, &mut Vec::new()) {
         None => Ok(()),
         Some(message) => Err(Error::unexpected_value(message)),
     }
+}
+
+/// Whether libbson takes `bytes` as a BSON string, as PHP's extension
+/// encodes one (`bson_utf8_validate()` with null bytes allowed): UTF-8, in
+/// which `C0 80`, the overlong two-byte form of NUL, also passes. No other
+/// overlong form, no surrogate, nothing past U+10FFFF and no truncated
+/// sequence does.
+pub fn encodes(bytes: &[u8]) -> bool {
+    let mut rest = bytes;
+    loop {
+        match std::str::from_utf8(rest) {
+            Ok(_) => return true,
+            Err(e) => {
+                let at = e.valid_up_to();
+                if rest.get(at..at + 2) != Some(&[0xc0, 0x80][..]) {
+                    return false;
+                }
+                rest = &rest[at + 2..];
+            }
+        }
+    }
+}
+
+/// `command` as the BSON PHP's extension sends: the strings [`string`]
+/// kept as binaries (those libbson takes, see [`encodes`]) written as the
+/// string elements they are, which a Rust string cannot hold.
+fn raw(command: &Document) -> bson::error::Result<RawDocumentBuf> {
+    fn marked(value: &Bson) -> bool {
+        match value {
+            Bson::Document(d) => d.values().any(marked),
+            Bson::Array(items) => items.iter().any(marked),
+            Bson::Binary(binary) => unencoded(binary).is_some(),
+            _ => false,
+        }
+    }
+    fn header(out: &mut Vec<u8>, kind: ElementType, key: &str) {
+        out.push(kind as u8);
+        out.extend_from_slice(key.as_bytes());
+        out.push(0);
+    }
+    fn write<'a>(
+        entries: &mut dyn Iterator<Item = (Cow<'a, str>, &'a Bson)>,
+        out: &mut Vec<u8>,
+    ) -> bson::error::Result<()> {
+        let start = out.len();
+        out.extend_from_slice(&[0; 4]);
+        for (key, value) in entries {
+            let key = key.as_ref();
+            match value {
+                Bson::Document(d) => {
+                    header(out, ElementType::EmbeddedDocument, key);
+                    write(&mut d.iter().map(|(k, v)| (Cow::Borrowed(k.as_str()), v)), out)?;
+                }
+                Bson::Array(items) => {
+                    header(out, ElementType::Array, key);
+                    write(&mut items.iter().enumerate().map(|(i, v)| (Cow::Owned(i.to_string()), v)), out)?;
+                }
+                Bson::Binary(binary) if let Some(bytes) = unencoded(binary) => {
+                    header(out, ElementType::String, key);
+                    out.extend_from_slice(&(bytes.len() as i32 + 1).to_le_bytes());
+                    out.extend_from_slice(bytes);
+                    out.push(0);
+                }
+                other => {
+                    let mut single = Document::new();
+                    single.insert(key, other.clone());
+                    let bytes = single.to_vec()?;
+                    out.extend_from_slice(&bytes[4..bytes.len() - 1]);
+                }
+            }
+        }
+        out.push(0);
+        let length = (out.len() - start) as i32;
+        out[start..start + 4].copy_from_slice(&length.to_le_bytes());
+        Ok(())
+    }
+    if !command.values().any(marked) {
+        return RawDocumentBuf::try_from(command);
+    }
+    let mut out = Vec::new();
+    write(&mut command.iter().map(|(k, v)| (Cow::Borrowed(k.as_str()), v)), &mut out)?;
+    RawDocumentBuf::from_bytes(out)
+}
+
+/// A reply as a document, a string that is not UTF-8 (one libbson took, see
+/// [`encodes`]) read as [`string`] gives it, as PHP reads it back.
+fn decode(reply: &RawDocument) -> bson::error::Result<Document> {
+    elements(reply).map(|fields| fields.into_iter().collect())
+}
+
+/// A raw document's fields, as [`decode`] reads them.
+fn elements(document: &RawDocument) -> bson::error::Result<Vec<(String, Bson)>> {
+    let bytes = document.as_bytes();
+    let mut offset = 4;
+    let mut out = Vec::new();
+    for element in document.iter_elements() {
+        let element = element?;
+        let key = element.key().as_str();
+        let start = offset + 1 + key.len() + 1;
+        offset = start + element.size();
+        let slice = &bytes[start..offset];
+        let value = match element.element_type() {
+            ElementType::String => string(&slice[4..slice.len() - 1]),
+            ElementType::EmbeddedDocument => Bson::Document(decode(RawDocument::from_bytes(slice)?)?),
+            ElementType::Array => {
+                Bson::Array(elements(RawDocument::from_bytes(slice)?)?.into_iter().map(|(_, v)| v).collect())
+            }
+            _ => Bson::try_from(element)?,
+        };
+        out.push((key.to_owned(), value));
+    }
+    Ok(out)
+}
+
+/// Whether the driver failed to read a reply as a document for a string in
+/// it that is not UTF-8.
+fn unreadable(e: &mongodb::error::Error) -> bool {
+    matches!(*e.kind, ErrorKind::Bson(ref b) if matches!(b.kind, bson::error::ErrorKind::Utf8Encoding { .. }))
+}
+
+/// The longest timeout handed to the driver, which adds it to `Instant::now()`.
+const LONGEST: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+
+/// A timeout of `seconds` (validated positive), capped at [`LONGEST`]: PHP
+/// accepts any float, infinity included, and a year waits as long.
+fn seconds(seconds: f64) -> Duration {
+    Duration::try_from_secs_f64(seconds).map_or(LONGEST, |timeout| timeout.min(LONGEST))
 }
 
 fn now() -> i64 {
@@ -585,7 +729,8 @@ impl Client {
         if config.connect_timeout.is_some_and(|t| t.is_nan() || t <= 0.0) {
             return Err(Error::InvalidArgument("Connect timeout must be greater than 0".into()));
         }
-        Ok(Client { config, driver: SyncMutex::new(None), link: SyncMutex::new(Link::default()) })
+        let database = SyncMutex::new(config.database.clone());
+        Ok(Client { config, database, driver: SyncMutex::new(None), link: SyncMutex::new(Link::default()) })
     }
 
     fn link(&self) -> MutexGuard<'_, Link> {
@@ -605,7 +750,7 @@ impl Client {
         if self.link().connected {
             return Ok(self);
         }
-        let budget = Duration::from_secs_f64(self.config.connect_timeout.unwrap_or(self.config.timeout));
+        let budget = seconds(self.config.connect_timeout.unwrap_or(self.config.timeout));
         let port = u16::try_from(self.config.port)
             .map_err(|_| Error::exception("MongoDB port must be between 1 and 65535", 0))?;
         let mut options = ClientOptions::default();
@@ -632,7 +777,9 @@ impl Client {
         // does after the replies to its SCRAM commands. Server selection
         // gives up within the budget (unsent); the reply gets one more
         // budget, so a refused dial never races the receive timeout.
-        let hello = tokio::time::timeout(budget * 2, driver.database("admin").run_command(doc! { "ping": 1 })).await;
+        let hello =
+            utopia_async::timeout(budget.saturating_mul(2), driver.database("admin").run_command(doc! { "ping": 1 }))
+                .await;
         match hello {
             Ok(Ok(reply)) => self.update_causal_consistency(&reply),
             Ok(Err(e)) => {
@@ -669,6 +816,25 @@ impl Client {
     /// PHP: `createUuid()`.
     pub fn create_uuid(&self) -> String {
         crate::uuid::uuid7()
+    }
+
+    /// The database every operation without an explicit one runs against.
+    ///
+    /// PHP: `getDatabase()`.
+    pub fn database(&self) -> String {
+        self.database.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Points every later operation without an explicit database at
+    /// `name`; fails on an empty name.
+    ///
+    /// PHP: `setDatabase($name)`.
+    pub fn set_database(&self, name: &str) -> Result<&Self> {
+        if name.is_empty() || name == "0" {
+            return Err(Error::InvalidArgument("Database name cannot be empty".into()));
+        }
+        *self.database.lock().unwrap_or_else(|e| e.into_inner()) = name.to_owned();
+        Ok(self)
     }
 
     /// The client itself: MongoDB creates databases on the fly.
@@ -757,19 +923,42 @@ impl Client {
             command.remove("readConcern");
         }
         encodable(&command)?;
-        let database = driver.database(db.unwrap_or(&self.config.database));
-        let timeout = Duration::from_secs_f64(self.config.timeout);
-        let outcome = match &handle {
-            Some(handle) => {
-                let mut guard = handle.lock().await;
-                let run = database.run_command(command).session(&mut *guard);
-                tokio::time::timeout(timeout, run).await
+        let current = self.database();
+        let database = driver.database(db.unwrap_or(&current));
+        let timeout = seconds(self.config.timeout);
+        let name = command.keys().next().cloned().unwrap_or_default();
+        let held = match command.get(command::GET_MORE) {
+            Some(id) if name == command::GET_MORE => {
+                let id = integer(id);
+                let mut link = self.link();
+                link.cursors.iter().position(|(held, _)| *held == id).map(|at| link.cursors.remove(at).1)
             }
-            None => tokio::time::timeout(timeout, database.run_command(command)).await,
+            _ => None,
+        };
+        let outcome = match held {
+            Some(held) => utopia_async::timeout(timeout, self.more(held)).await,
+            None => {
+                let command = raw(&command).map_err(|e| Error::exception(e.to_string(), 0))?;
+                let retry = matches!(name.as_str(), command::FIND | command::AGGREGATE).then(|| command.clone());
+                let outcome = match &handle {
+                    Some(handle) => {
+                        let mut guard = handle.lock().await;
+                        let run = database.run_raw_command(command).session(&mut *guard);
+                        utopia_async::timeout(timeout, run).await
+                    }
+                    None => utopia_async::timeout(timeout, database.run_raw_command(command)).await,
+                };
+                match (outcome, retry) {
+                    (Ok(Err(e)), Some(command)) if unreadable(&e) => {
+                        utopia_async::timeout(timeout, self.cursor(&database, command, handle.as_ref())).await
+                    }
+                    (outcome, _) => outcome.map(|reply| reply.map_err(|e| self.driver_error(e))),
+                }
+            }
         };
         let reply = match outcome {
             Ok(Ok(reply)) => reply,
-            Ok(Err(e)) => return Err(self.driver_error(e)),
+            Ok(Err(e)) => return Err(e),
             Err(_) => {
                 self.invalidate(false);
                 return Err(Error::exception("Receive timeout: no data received within reasonable time", 11601));
@@ -782,6 +971,74 @@ impl Client {
             tracked.last_use = now();
         }
         self.parse_response(reply)
+    }
+
+    /// Runs the cursor command `command` again for a reply holding a string
+    /// that is not UTF-8 (one libbson took, see [`encodes`]), which the
+    /// driver reads only through a raw cursor: its first reply, as
+    /// [`decode`] reads it. The cursor stays open for the caller's
+    /// `getMore` (see [`Self::more`]).
+    async fn cursor(
+        &self,
+        database: &mongodb::Database,
+        command: RawDocumentBuf,
+        handle: Option<&Arc<Mutex<ClientSession>>>,
+    ) -> Result<Document> {
+        let run = database.run_raw_cursor_command(command);
+        match handle {
+            Some(handle) => {
+                let mut guard = handle.lock().await;
+                let mut cursor = run.session(&mut *guard).batch().await.map_err(|e| self.driver_error(e))?;
+                let batch = cursor.stream(&mut guard).next().await;
+                drop(guard);
+                self.batch(batch, Held::Session(cursor, handle.clone()))
+            }
+            None => {
+                let mut cursor = run.batch().await.map_err(|e| self.driver_error(e))?;
+                let batch = cursor.next().await;
+                self.batch(batch, Held::Implicit(cursor))
+            }
+        }
+    }
+
+    /// The next reply of a cursor [`Self::cursor`] opened: the server's
+    /// `getMore` reply, in the batch size the cursor was opened with.
+    async fn more(&self, held: Held) -> Result<Document> {
+        match held {
+            Held::Implicit(mut cursor) => {
+                let batch = cursor.next().await;
+                self.batch(batch, Held::Implicit(cursor))
+            }
+            Held::Session(mut cursor, handle) => {
+                let batch = {
+                    let mut guard = handle.lock().await;
+                    cursor.stream(&mut guard).next().await
+                };
+                self.batch(batch, Held::Session(cursor, handle))
+            }
+        }
+    }
+
+    /// A cursor's reply as a document; the cursor is kept while the server
+    /// holds it open.
+    fn batch(&self, batch: Option<mongodb::error::Result<RawBatch>>, held: Held) -> Result<Document> {
+        let batch = match batch {
+            Some(batch) => batch.map_err(|e| self.driver_error(e))?,
+            None => return Err(Error::exception("Invalid response: cursor is exhausted", 0)),
+        };
+        let reply = decode(batch.as_raw_document()).map_err(|e| Error::exception(e.to_string(), 0))?;
+        let id = match reply.get("cursor") {
+            Some(Bson::Document(cursor)) => cursor.get("id").map_or(0, integer),
+            _ => 0,
+        };
+        if id != 0 {
+            let mut link = self.link();
+            if link.cursors.len() >= HELD_CURSORS {
+                link.cursors.remove(0);
+            }
+            link.cursors.push((id, held));
+        }
+        Ok(reply)
     }
 
     /// A driver error as PHP reports the same failure.
@@ -894,8 +1151,18 @@ impl Client {
     /// PHP: `updateCausalConsistency($result)`.
     fn update_causal_consistency(&self, reply: &Document) {
         let mut link = self.link();
+        // Replies of concurrent commands can arrive out of order: keep the
+        // latest operation time (PHP's one socket sees them in order).
         if let Some(time) = reply.get("operationTime") {
-            link.operation_time = Some(time.clone());
+            let newer = match (time, &link.operation_time) {
+                (Bson::Timestamp(new), Some(Bson::Timestamp(old))) => {
+                    (new.time, new.increment) >= (old.time, old.increment)
+                }
+                _ => true,
+            };
+            if newer {
+                link.operation_time = Some(time.clone());
+            }
         }
         if let Some(time) = reply.get("$clusterTime") {
             link.cluster_time = Some(time.clone());
@@ -947,7 +1214,8 @@ impl Client {
     pub async fn drop_database(&self, options: Document, db: Option<&str>) -> Result<bool> {
         let mut command = doc! { "dropDatabase": 1 };
         merge(&mut command, options);
-        let reply = self.query(command, Some(db.unwrap_or(&self.config.database))).await?;
+        let current = self.database();
+        let reply = self.query(command, Some(db.unwrap_or(&current))).await?;
         Ok(Self::ok(&reply))
     }
 
@@ -1542,7 +1810,7 @@ impl Client {
         let delay = options.get("retryDelayMs").filter(|v| set(Some(v))).map_or(100, integer);
         let pause = || async move {
             if delay > 0 {
-                tokio::time::sleep(Duration::from_millis(delay as u64)).await;
+                utopia_async::sleep(Duration::from_millis(delay as u64)).await;
             }
         };
         let mut attempt = 0;
@@ -1746,7 +2014,7 @@ impl Client {
             connected: link.connected,
             host: self.config.host.clone(),
             port: self.config.port,
-            database: self.config.database.clone(),
+            database: self.database(),
             active_sessions: link.sessions.len(),
             cluster_time_set: link.cluster_time.is_some(),
             operation_time_set: link.operation_time.is_some(),
@@ -1821,7 +2089,7 @@ mod tests {
         assert_eq!(unencoded(&marker), Some(&b"\x9f"[..]));
     }
 
-    /// What PHP's extension (2.5) throws for these documents.
+    /// What PHP's extension (2.5.4 and later) throws for these documents.
     #[test]
     fn unencodable_commands() {
         let refused = |d: Document| match encodable(&d) {
@@ -1835,19 +2103,75 @@ mod tests {
         ] }] } };
         assert_eq!(
             refused(filter),
-            (class, b"Detected invalid UTF-8 for field path \"filter.$and.0.$or.1..$gt\": \x9f".to_vec())
+            (class, b"Detected invalid UTF-8 for field path \"filter.$and.0.$or.0..$lt\": \xf0".to_vec())
         );
-        let last = doc! { "a": string(b"\xff"), "b": { "c": string(b"\xfe"), "d": "ok" }, "e": [1, string(b"\xfd")] };
-        assert_eq!(refused(last).1, b"Detected invalid UTF-8 for field path \"e.1\": \xfd");
-        // A null byte key ends its document; a later string still counts.
+        // The first refusal in document order is the one reported.
+        let first = doc! { "a": string(b"\xff"), "b": { "c": string(b"\xfe"), "d": "ok" }, "e": [1, string(b"\xfd")] };
+        assert_eq!(refused(first).1, b"Detected invalid UTF-8 for field path \"a\": \xff");
+        let nested = doc! { "a": { "k": string(b"\xfe") }, "b": string(b"\xff") };
+        assert_eq!(refused(nested).1, b"Detected invalid UTF-8 for field path \"a.k\": \xfe");
         let key = doc! { "a": string(b"\xff"), "b": { "x\0y": 1, "z": string(b"\xfc") }, "e": "ok" };
-        assert_eq!(refused(key).1, b"BSON keys cannot contain null bytes. Unexpected null byte after \"x\".");
+        assert_eq!(refused(key).1, b"Detected invalid UTF-8 for field path \"a\": \xff");
         let after = doc! { "a": { "x\0y": 1 }, "b": string(b"\xfc") };
-        assert_eq!(refused(after).1, b"Detected invalid UTF-8 for field path \"b\": \xfc");
+        assert_eq!(refused(after).1, b"BSON keys cannot contain null bytes. Unexpected null byte after \"x\".");
         // `%s`: the string up to its first null byte.
         let nul = doc! { "a": { "k": string(b"ab\xffcd\0ef") } };
         assert_eq!(refused(nul).1, b"Detected invalid UTF-8 for field path \"a.k\": ab\xffcd");
         assert!(encodable(&doc! { "a": string("é".as_bytes()) }).is_ok());
+        // `C0 80` passes libbson; the first string it refuses is reported.
+        let overlong = doc! { "documents": [{ "a": string(b"\x14\xc0\x80"), "b": string(b"\xc0\x81") }] };
+        assert_eq!(refused(overlong).1, b"Detected invalid UTF-8 for field path \"documents.0.b\": \xc0\x81");
+    }
+
+    /// The strings libbson takes, as PHP 2.5.5 encodes them: UTF-8 and the
+    /// overlong NUL `C0 80`, no other overlong form or surrogate.
+    #[test]
+    fn libbson_strings() {
+        let taken: [&[u8]; 6] = [b"", b"a\0b", b"\xc0\x80", b"a\xc0\x80b\xc0\x80", b"\xc0\x80\0", b"\xe0\xa0\x80"];
+        for bytes in taken {
+            assert!(encodes(bytes), "{bytes:x?}");
+        }
+        let refused: [&[u8]; 12] = [
+            b"\xc0",
+            b"\xc0\x81",
+            b"\xc1\x80",
+            b"\xe0\x80\x80",
+            b"\xe0\x9f\xbf",
+            b"\xf0\x80\x80\x80",
+            b"\xf0\x8f\xbf\xbf",
+            b"\xed\xa0\x80",
+            b"\xf4\x90\x80\x80",
+            b"\xf8\x88\x80\x80\x80",
+            b"\xff",
+            b"\xc0\x80\xe2\x82",
+        ];
+        for bytes in refused {
+            assert!(!encodes(bytes), "{bytes:x?}");
+        }
+    }
+
+    /// A string libbson takes goes out as a string element and reads back
+    /// as the bytes it was.
+    #[test]
+    fn overlong_nul_round_trips() {
+        let command = doc! { "insert": "c", "documents": [{ "_id": 1, "t": string(b"\x14\xc0\x80"), "u": ["x", string(b"\xc0\x80")] }] };
+        let encoded = raw(&command).expect("raw");
+        let bytes = encoded.as_bytes();
+        let element = b"\x02t\0\x04\0\0\0\x14\xc0\x80\0";
+        assert!(bytes.windows(element.len()).any(|w| w == element));
+        assert!(bson::Document::try_from(encoded.as_ref()).is_err());
+        let decoded = decode(encoded.as_ref()).expect("decode");
+        let Some(Bson::Array(documents)) = decoded.get("documents") else { panic!("documents") };
+        let Some(Bson::Document(document)) = documents.first() else { panic!("document") };
+        let Some(Bson::Binary(t)) = document.get("t") else { panic!("t") };
+        assert_eq!(unencoded(t), Some(&b"\x14\xc0\x80"[..]));
+        let Some(Bson::Array(u)) = document.get("u") else { panic!("u") };
+        assert_eq!(u[0], Bson::String("x".into()));
+        assert!(matches!(&u[1], Bson::Binary(b) if unencoded(b) == Some(&b"\xc0\x80"[..])));
+        assert_eq!(document.get("_id"), Some(&Bson::Int32(1)));
+        // Without such a string, the command is BSON's own encoding.
+        let plain = doc! { "find": "c", "filter": { "a": 1 } };
+        assert_eq!(raw(&plain).expect("raw").as_bytes(), plain.to_vec().expect("bytes"));
     }
 
     #[test]
@@ -1856,6 +2180,17 @@ mod tests {
         assert_eq!(bad(Config::new("", "h", 1, "u", "p")), "Database name cannot be empty");
         assert_eq!(bad(Config::new("d", "h", 0, "u", "p")), "Port must be between 1 and 65535");
         assert_eq!(bad(Config::new("d", "h", 1, "u", "")), "Password cannot be empty");
+    }
+
+    #[test]
+    fn current_database() {
+        let client = client();
+        assert_eq!(client.database(), "db");
+        client.set_database("renamed").unwrap();
+        assert_eq!(client.database(), "renamed");
+        assert_eq!(client.connection_info().database, "renamed");
+        assert_eq!(client.set_database("").unwrap_err().message(), "Database name cannot be empty");
+        assert_eq!(client.database(), "renamed");
     }
 
     #[test]
